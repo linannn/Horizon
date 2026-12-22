@@ -66,3 +66,32 @@ def test_daily_config_routes_sources_to_focused_profile_without_ai_classificatio
     assert config.digest.max_items == 20
     assert config.digest.max_items_per_source == 2
     assert config.processing.profile_settings["tech-news"].threshold == 5.0
+
+
+def test_daily_config_includes_v2ex_ai_community_feeds() -> None:
+    config = json.loads(Path("data/config.github.json").read_text(encoding="utf-8"))
+    v2ex_feeds = [
+        source
+        for source in config["sources"]["rss"]
+        if source["name"].startswith("V2EX ")
+    ]
+
+    assert [source["name"] for source in v2ex_feeds] == [
+        "V2EX Claude",
+        "V2EX OpenAI",
+        "V2EX Gemini",
+        "V2EX Vibe Coding",
+        "V2EX LocalLLM",
+        "V2EX AIGC",
+    ]
+    assert all(
+        source["enabled"]
+        and source["category"] == "community"
+        and source["profile"] == "tech-news"
+        for source in v2ex_feeds
+    )
+    assert config["digest"]["category_groups"]["community"] == {
+        "name": "Developer Community",
+        "limit": 3,
+        "categories": ["community"],
+    }

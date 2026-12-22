@@ -308,6 +308,48 @@
         "enabled": true,
         "category": "discovery",
         "profile": "tech-news"
+      },
+      {
+        "name": "V2EX Claude",
+        "url": "https://www.v2ex.com/feed/claude.xml",
+        "enabled": true,
+        "category": "community",
+        "profile": "tech-news"
+      },
+      {
+        "name": "V2EX OpenAI",
+        "url": "https://www.v2ex.com/feed/openai.xml",
+        "enabled": true,
+        "category": "community",
+        "profile": "tech-news"
+      },
+      {
+        "name": "V2EX Gemini",
+        "url": "https://www.v2ex.com/feed/gemini.xml",
+        "enabled": true,
+        "category": "community",
+        "profile": "tech-news"
+      },
+      {
+        "name": "V2EX Vibe Coding",
+        "url": "https://www.v2ex.com/feed/vibecoding.xml",
+        "enabled": true,
+        "category": "community",
+        "profile": "tech-news"
+      },
+      {
+        "name": "V2EX LocalLLM",
+        "url": "https://www.v2ex.com/feed/localllm.xml",
+        "enabled": true,
+        "category": "community",
+        "profile": "tech-news"
+      },
+      {
+        "name": "V2EX AIGC",
+        "url": "https://www.v2ex.com/feed/aigc.xml",
+        "enabled": true,
+        "category": "community",
+        "profile": "tech-news"
       }
     ],
     "reddit": {
@@ -428,6 +470,13 @@
         "allow_backfill": true,
         "categories": [
           "engineering-practice"
+        ]
+      },
+      "community": {
+        "name": "Developer Community",
+        "limit": 3,
+        "categories": [
+          "community"
         ]
       }
     },
