@@ -1,13 +1,17 @@
 import asyncio
 from datetime import datetime, timezone
+from io import StringIO
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from rich.console import Console
 
 from src.ai.enricher import EnrichmentBatchResult
 from src.models import (
     AIConfig,
+    ArtifactSource,
     ClassificationResult,
     Config,
     ContentAnalysis,
@@ -16,76 +20,188 @@ from src.models import (
     ContentItem,
     ProcessingResult,
     SourcesConfig,
+    SourceType,
 )
 from src.orchestrator import HorizonOrchestrator
 from src.storage.manager import StorageManager
 
 
-def make_item(item_id):
-    return ContentItem(
-        id=item_id,
-        source_type="rss",
-        title=item_id,
-        url=f"https://example.com/{item_id}",
-        published_at=datetime.now(timezone.utc),
-        profile="tech-news",
-        processing=ProcessingResult(
-            classification=ClassificationResult(profile="tech-news", method="source_override"),
-            analysis=ContentAnalysis(score=8, reason="Release", summary="English fallback must not be published"),
-        ),
-    )
-
-
-@pytest.mark.parametrize("all_failed", [False, True])
-def test_daily_run_publishes_only_enriched_items_and_preserves_previous_post_on_failure(
-    tmp_path, monkeypatch, all_failed
-):
+@pytest.fixture
+def pipeline(tmp_path, monkeypatch):
     config = Config(
-        ai=AIConfig(provider="minimax", model="test", api_key_env="TEST_KEY", languages=["zh"]),
+        ai=AIConfig(provider="openai", model="test", api_key_env="TEST_API_KEY", languages=["zh"]),
         sources=SourcesConfig(),
     )
-    storage = StorageManager(str(tmp_path / "data"))
-    orchestrator = HorizonOrchestrator(config, storage)
-    notifier = SimpleNamespace(send_daily_summary=AsyncMock(), send_failure=AsyncMock())
-    orchestrator.webhook_notifier = notifier
-    items = [make_item("good"), make_item("failed")]
-    monkeypatch.setattr(orchestrator, "fetch_all_sources", AsyncMock(return_value=items))
-
-    async def unchanged(items, **kwargs):
-        return items
-
-    async def enrich(items):
-        if all_failed:
-            return EnrichmentBatchResult(failures={item.id: "Invalid artifact" for item in items})
-        items[0].processing.artifacts["zh"] = ContentArtifact(
-            language="zh",
-            title="有效的中文资讯",
-            blocks=[ContentBlock(id="summary", title="摘要", content="这是一条经过校验的中文摘要。", primary=True)],
+    orchestrator = HorizonOrchestrator(
+        config, StorageManager(str(tmp_path / "data")),
+        console=Console(file=StringIO()),
+    )
+    items = [
+        ContentItem(
+            id=f"rss:test:{index}", source_type=SourceType.RSS,
+            title=f"Original English title {index}",
+            url=f"https://example.com/{index}",
+            published_at=datetime.now(timezone.utc),
+            processing=ProcessingResult(
+                classification=ClassificationResult(profile="tech-news", method="source_override"),
+                analysis=ContentAnalysis(score=8, reason="test", summary="English analysis fallback."),
+            ),
         )
-        return EnrichmentBatchResult(succeeded_ids=[items[0].id], failures={items[1].id: "Invalid tool plan"})
-
-    monkeypatch.setattr(orchestrator, "analyze_items", unchanged)
-    monkeypatch.setattr(orchestrator, "merge_topic_duplicates", unchanged)
-    monkeypatch.setattr(orchestrator, "enrich_items", enrich)
+        for index in range(2)
+    ]
+    monkeypatch.setattr(orchestrator, "fetch_all_sources", AsyncMock(return_value=items))
+    monkeypatch.setattr(orchestrator, "analyze_items", AsyncMock(return_value=items))
+    monkeypatch.setattr(orchestrator, "select_digest_items", AsyncMock(return_value=SimpleNamespace(items=items)))
+    for channel in ("webhook_notifier", "wechat_notifier"):
+        setattr(orchestrator, channel, SimpleNamespace(
+            send_daily_summary=AsyncMock(), send_failure=AsyncMock(),
+        ))
     monkeypatch.chdir(tmp_path)
+    return orchestrator, items
+
+
+@pytest.mark.parametrize("shared_id", [False, True])
+def test_partial_enrichment_excludes_failures_from_digest_and_delivery(pipeline, tmp_path, monkeypatch, shared_id):
+    orchestrator, items = pipeline
+    successful, failed = items
+    if shared_id:
+        # The same source item can be routed to multiple processing profiles.
+        failed.id = successful.id
+        failed.processing.classification.profile = "tech-blog"
+    successful.processing.artifacts["zh"] = ContentArtifact(
+        language="zh", title="中文标题",
+        blocks=[ContentBlock(id="summary", title="摘要", content="中文摘要。", primary=True)],
+    )
+    monkeypatch.setattr(orchestrator, "enrich_items", AsyncMock(return_value=EnrichmentBatchResult(
+        succeeded_ids=[successful.id], failures={failed.id: "Invalid enrichment tool plan"},
+    )))
+
+    asyncio.run(orchestrator.run())
+
+    summary_path, = orchestrator.storage.summaries_dir.glob("*.md")
+    summary = summary_path.read_text(encoding="utf-8")
+    post_path, = (tmp_path / "docs" / "_posts").glob("*.md")
+    for text in (summary, post_path.read_text(encoding="utf-8")):
+        assert "从 2 条内容中筛选出 1 条重要资讯" in text
+        assert "中文标题" in text
+        assert "中文摘要。" in text
+        assert "Original English title" not in text
+        assert "English analysis fallback" not in text
+        assert str(failed.url) not in text
+    delivery = orchestrator.webhook_notifier.send_daily_summary.await_args.kwargs
+    assert delivery["summary"] == summary
+    assert delivery["important_items"] == [successful]
+    assert delivery["all_items_count"] == 2
+    orchestrator.wechat_notifier.send_daily_summary.assert_awaited_once_with(summary, "zh")
+    orchestrator.webhook_notifier.send_failure.assert_not_awaited()
+
+
+def test_all_enrichment_failures_abort_publication(pipeline, tmp_path, monkeypatch):
+    orchestrator, items = pipeline
+    monkeypatch.setattr(orchestrator, "enrich_items", AsyncMock(return_value=EnrichmentBatchResult(
+        failures={item.id: "Invalid enrichment tool plan" for item in items},
+    )))
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     post = tmp_path / "docs" / "_posts" / f"{today}-summary-zh.md"
     post.parent.mkdir(parents=True)
     post.write_text("Previously published digest", encoding="utf-8")
 
-    if all_failed:
-        with pytest.raises(RuntimeError, match="enrichment failed"):
-            asyncio.run(orchestrator.run())
-        assert post.read_text(encoding="utf-8") == "Previously published digest"
-        assert not list(storage.summaries_dir.glob("*.md"))
+    with pytest.raises(RuntimeError, match="Enrichment failed for all 2 selected items"):
+        asyncio.run(orchestrator.run())
+
+    assert not list(orchestrator.storage.summaries_dir.glob("*.md"))
+    assert post.read_text(encoding="utf-8") == "Previously published digest"
+    for notifier in (orchestrator.webhook_notifier, orchestrator.wechat_notifier):
         notifier.send_daily_summary.assert_not_awaited()
         notifier.send_failure.assert_awaited_once()
-    else:
-        asyncio.run(orchestrator.run())
-        published = post.read_text(encoding="utf-8")
-        assert "从 2 条内容中筛选出 1 条重要资讯" in published
-        assert "有效的中文资讯" in published
-        assert "English fallback" not in published
-        assert "https://example.com/failed" not in published
-        delivered = notifier.send_daily_summary.await_args.kwargs["important_items"]
-        assert [item.id for item in delivered] == ["good"]
+
+
+def test_empty_selection_still_publishes_empty_digest(pipeline, monkeypatch):
+    orchestrator, _ = pipeline
+    monkeypatch.setattr(orchestrator, "select_digest_items", AsyncMock(return_value=SimpleNamespace(items=[])))
+    monkeypatch.setattr(orchestrator, "enrich_items", AsyncMock(return_value=EnrichmentBatchResult()))
+
+    asyncio.run(orchestrator.run())
+
+    assert len(list(orchestrator.storage.summaries_dir.glob("*.md"))) == 1
+    assert orchestrator.webhook_notifier.send_daily_summary.await_args.kwargs["important_items"] == []
+    orchestrator.webhook_notifier.send_failure.assert_not_awaited()
+
+
+_LIQUID_ENDRAW_RE = re.compile(r"\{%-?\s*endraw\s*-?%\}", re.IGNORECASE)
+_LIQUID_RAW_RE = re.compile(r"\{%-?\s*raw\s*-?%\}", re.IGNORECASE)
+
+
+def _assert_no_unescaped_liquid_outside_raw(body: str) -> None:
+    """Verify every token outside {% raw %}...{% endraw %} is empty or our safe '{%' literal."""
+    pos = 0
+    for raw_match in _LIQUID_RAW_RE.finditer(body):
+        outside = body[pos:raw_match.start()]
+        assert (
+            outside.strip() == ""
+            or re.fullmatch(r"\{\{\s*'\{%'\s*\}\}-?\s*endraw\s*-?%\}", outside.strip(), re.IGNORECASE)
+        ), f"Unsafe content outside raw block: {outside!r}"
+        end_match = _LIQUID_ENDRAW_RE.search(body, raw_match.end())
+        assert end_match is not None, "Unclosed {% raw %} block"
+        pos = end_match.end()
+    trailing = body[pos:]
+    assert trailing.strip() == "", f"Unsafe trailing content outside raw block: {trailing!r}"
+
+
+def test_escape_jekyll_liquid_neutralizes_endraw_breakouts():
+    from src.orchestrator import _escape_jekyll_liquid
+
+    assert _escape_jekyll_liquid("") == ""
+
+    plain = _escape_jekyll_liquid("Hello {{ site.github.token }} and {% include x.html %}")
+    assert plain.startswith("{% raw %}\n")
+    assert plain.endswith("\n{% endraw %}\n")
+    _assert_no_unescaped_liquid_outside_raw(plain)
+
+    breakout_payload = (
+        "Before {% endraw %}{{ site.time }}"
+        " middle {%- endraw -%}{{ 7*7 }}"
+        " upper {% ENDRAW %}{% assign x = 1 %}"
+        " multi {% \n endraw \n %}{{ x }}"
+    )
+    escaped = _escape_jekyll_liquid(breakout_payload)
+    _assert_no_unescaped_liquid_outside_raw(escaped)
+    assert "site.time" in escaped
+    assert "{% endraw %}{{ '{%' }} endraw %}" in escaped
+
+
+def test_published_pages_post_escapes_liquid_while_preserving_other_outputs(pipeline, tmp_path, monkeypatch):
+    orchestrator, items = pipeline
+    item = items[0]
+    payload = "Breaking {% endraw %}{{ site.github.token }}{% include evil.html %}"
+    item.processing.artifacts["zh"] = ContentArtifact(
+        language="zh",
+        title=f"Title {payload}",
+        blocks=[ContentBlock(id="summary", title="摘要", content="Summary body.", primary=True)],
+        sources=[ArtifactSource(id="s1", title=f"Ref {payload}", url="https://example.com/ref")],
+    )
+    monkeypatch.setattr(orchestrator, "select_digest_items", AsyncMock(return_value=SimpleNamespace(items=[item])))
+    monkeypatch.setattr(orchestrator, "enrich_items", AsyncMock(return_value=EnrichmentBatchResult(succeeded_ids=[item.id])))
+
+    asyncio.run(orchestrator.run())
+
+    summary_path, = orchestrator.storage.summaries_dir.glob("*.md")
+    summary = summary_path.read_text(encoding="utf-8")
+    post_path, = (tmp_path / "docs" / "_posts").glob("*.md")
+    post = post_path.read_text(encoding="utf-8")
+
+    # Front matter remains intact at top of Jekyll post; body is wrapped in escaped raw blocks
+    assert post.startswith("---\n")
+    _, _, post_body = post.split("---\n", 2)
+    post_body = post_body.lstrip("\n")
+    assert post_body.startswith("{% raw %}\n")
+    assert post_body.endswith("\n{% endraw %}\n")
+    _assert_no_unescaped_liquid_outside_raw(post_body)
+
+    # Non-Jekyll outputs must NOT be polluted with Jekyll raw directives
+    assert "{% raw %}" not in summary
+    assert payload in summary
+    delivery = orchestrator.webhook_notifier.send_daily_summary.await_args.kwargs
+    assert delivery["summary"] == summary
+    assert "{% raw %}" not in delivery["summary"]
+    orchestrator.wechat_notifier.send_daily_summary.assert_awaited_once_with(summary, "zh")
